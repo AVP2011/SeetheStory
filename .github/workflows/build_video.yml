@@ -1,0 +1,50 @@
+# OPTIONAL cloud build. Run by hand from the Actions tab; you download the video, check it,
+# and upload it. Read "GitHub Actions" in README.md before adding a schedule.
+name: build-video
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [auto, explainer, gita, hanuman]
+        default: auto
+  # schedule:
+  #   - cron: "30 2 * * *"   # 08:00 IST
+permissions:
+  contents: write
+concurrency: build-video
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -r requirements.txt && playwright install --with-deps chromium
+      - run: python scripts/setup_data.py fonts
+      - run: python main.py build --mode "$MODE"
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video
+          path: |
+            output/*/video.mp4
+            output/*/thumbnail.*
+            output/*/meta.json
+          retention-days: 3
+      - name: Save progress
+        run: |
+          git config user.name "video-bot"
+          git config user.email "video-bot@users.noreply.github.com"
+          git add data/state.json
+          git diff --cached --quiet || (git commit -m "Advance queue" && git push)
