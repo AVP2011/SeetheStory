@@ -1,10 +1,11 @@
-"""Voiceover (edge-tts) and word-highlighted .ass captions."""
+"""Voiceover (edge-tts, with Kokoro on this computer as fallback) and word-highlighted captions."""
 import asyncio
 import json
 import re
 import subprocess
+import wave
 
-from .config import DATA, VOICES
+from .config import DATA, MODELS, VOICE
 
 
 def run(cmd, cwd=None):
@@ -19,9 +20,7 @@ def duration(path):
                       "-of", "default=nw=1:nk=1", path]).strip())
 
 
-def fix_pronunciation(text, lang):
-    if lang != "en":
-        return text
+def fix_pronunciation(text):
     swaps = json.loads((DATA / "pronunciation_map.json").read_text(encoding="utf-8"))
     for word, spoken in swaps.items():
         text = re.sub(rf"\b{re.escape(word)}\b", spoken, text, flags=re.I)
@@ -45,28 +44,79 @@ async def _speak(text, voice, rate, out):
     return words
 
 
-def speak(text, voice_key, out_wav, offline=False):
-    """Writes a 48 kHz WAV and returns [(start, end, word)]."""
-    if offline:
-        parts = text.split()
-        words = [(i * 0.33, (i + 1) * 0.33, w) for i, w in enumerate(parts)]
-        run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000",
-             "-t", f"{len(parts) * 0.33 + 0.4:.2f}", "-af", "volume=-24dB", "-ac", "2", out_wav])
-        return words
+KOKORO_MODEL = MODELS / "kokoro-v1.0.onnx"
+KOKORO_VOICES = MODELS / "voices-v1.0.bin"
 
+
+def _convert(source, out_wav):
+    run(["ffmpeg", "-y", "-i", source, "-af", "loudnorm=I=-16:TP=-1.5,apad=pad_dur=0.3",
+         "-ar", "48000", "-ac", "2", out_wav])
+
+
+def estimate_words(text, seconds):
+    """Spreads words over the audio by length, for voices that give no timings."""
+    parts = text.split()
+    weights = [len(w) + (4 if w[-1] in ".!?" else 2) for w in parts]
+    words, at = [], 0.0
+    for word, weight in zip(parts, weights):
+        length = seconds * weight / sum(weights)
+        words.append((at, at + length, word))
+        at += length
+    return words
+
+
+def _edge(text, out_wav):
     mp3 = out_wav.with_suffix(".mp3")
-    rate = "-8%" if voice_key == "verse" else "+0%"
     for attempt in range(3):
         try:
-            words = asyncio.run(_speak(text, VOICES[voice_key], rate, mp3))
+            words = asyncio.run(_speak(text, VOICE, "+0%", mp3))
             break
         except Exception:
             if attempt == 2:
                 raise
-    pad = 0.6 if voice_key == "verse" else 0.3
-    run(["ffmpeg", "-y", "-i", mp3, "-af", f"loudnorm=I=-16:TP=-1.5,apad=pad_dur={pad}",
-         "-ar", "48000", "-ac", "2", out_wav])
-    return words
+    _convert(mp3, out_wav)
+    return words or estimate_words(text, duration(mp3))
+
+
+def _load_kokoro():
+    if not (KOKORO_MODEL.exists() and KOKORO_VOICES.exists()):
+        raise RuntimeError("Backup voice is not installed. See 'Backup voice' in README.md.")
+    from kokoro_onnx import Kokoro
+    return Kokoro(str(KOKORO_MODEL), str(KOKORO_VOICES))
+
+
+def _kokoro(engine, text, out_wav):
+    british = VOICE.startswith("en-GB-")
+    samples, rate = engine.create(text, voice="bf_emma" if british else "af_heart", speed=1.0,
+                                  lang="en-gb" if british else "en-us")
+    raw = out_wav.with_suffix(".raw.wav")
+    pcm = (samples.clip(-1, 1) * 32767).astype("<i2")
+    with wave.open(str(raw), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(pcm.tobytes())
+    _convert(raw, out_wav)
+    return estimate_words(text, len(samples) / rate)
+
+
+def _offline(text, out_wav):
+    parts = text.split()
+    run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000",
+         "-t", f"{len(parts) * 0.33 + 0.4:.2f}", "-af", "volume=-24dB", "-ac", "2", out_wav])
+    return [(i * 0.33, (i + 1) * 0.33, w) for i, w in enumerate(parts)]
+
+
+def narrate(texts, wavs, offline=False):
+    """Speaks every scene with ONE voice. Returns ([words per scene], engine name)."""
+    if offline:
+        return [_offline(t, w) for t, w in zip(texts, wavs)], "test tone"
+    try:
+        return [_edge(t, w) for t, w in zip(texts, wavs)], f"edge-tts {VOICE}"
+    except Exception as e:
+        print(f"  main voice failed ({type(e).__name__}); using the Kokoro backup for the whole video")
+        engine = _load_kokoro()
+        return [_kokoro(engine, t, w) for t, w in zip(texts, wavs)], "Kokoro-82M (Apache 2.0)"
 
 
 def _time(t):

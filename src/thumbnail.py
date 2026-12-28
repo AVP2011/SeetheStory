@@ -11,7 +11,7 @@ def _data_uri(path, mime):
     return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}"
 
 
-def render(headline, badge, hero, out_png, spiritual):
+def render(headline, badge, hero, out_png):
     from playwright.sync_api import sync_playwright
 
     faces = ""
@@ -22,7 +22,7 @@ def render(headline, badge, hero, out_png, spiritual):
     page_html = (ROOT / "templates" / "thumbnail.html").read_text(encoding="utf-8")
     for key, value in {
         "__FONTS__": faces,
-        "__THEME__": "spiritual" if spiritual else "explainer",
+        "__THEME__": "explainer",
         "__HERO__": _data_uri(hero, "image/png"),
         "__BADGE__": html.escape(badge),
         "__HEADLINE__": html.escape(headline),

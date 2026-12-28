@@ -1,7 +1,18 @@
+# secrets
 .env
+.env.*
+!.env.example
+client_secret*.json
+credentials*.json
+token*.json
+*.pem
+*.key
+# local data and builds
 .venv/
 __pycache__/
 output/
 work/
-client_secret*.json
 logs/
+models/
+data/history.json
+data/history.part

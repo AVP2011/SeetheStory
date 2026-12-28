@@ -22,20 +22,14 @@ CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 FORMATS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 FPS = 30
 
-VOICES = {
-    "en": os.getenv("VOICE_EN", "en-US-AvaMultilingualNeural"),
-    "hi": os.getenv("VOICE_HI", "hi-IN-SwaraNeural"),
-    "es": os.getenv("VOICE_ES", "es-MX-DaliaNeural"),
-    "fr": os.getenv("VOICE_FR", "fr-FR-YvetteNeural"),
-    "de": os.getenv("VOICE_DE", "de-DE-TanjaNeural"),
-    "pt": os.getenv("VOICE_PT", "pt-BR-FranciscaNeural"),
-    "verse": "hi-IN-MadhurNeural",
-}
+def _voice(name, default):
+    """US or British English voices only."""
+    value = os.getenv(name, default)
+    return value if value.startswith(("en-US-", "en-GB-")) else default
 
-ART_SUFFIX = (
-    "warm sacred Indian digital painting, soft golden divine lighting, cinematic storybook art, "
-    "respectful traditional iconography, ultra-detailed, no text, no watermarks"
-)
+
+VOICE = _voice("VOICE_EN", "en-US-AvaMultilingualNeural")
+MODELS = ROOT / "models"
 
 
 def env(name: str, default: str = "") -> str:

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-python main.py build --mode auto            make the next video into output/ (nothing is posted)
-python main.py publish output/<folder>      upload after you have watched it
-python main.py stream  output/<folder>      optional Twitch/Kick rerun
+python main.py build            make the next video into output/ (nothing is posted)
+python main.py dashboard        watch it, then Approve (uploads as private) or Reject
+python main.py check-sources    test that every topic's source pages can be read
+python main.py stream <folder>  optional Twitch/Kick rerun of an approved video
 """
 import argparse
 import json
@@ -11,126 +12,166 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from src import content, llm, thumbnail, tts, video, visuals, youtube
-from src.config import CACHE, FORMATS, OUTPUT, env
+from src import content, llm, review, sources, thumbnail, tts, video, visuals
+from src.config import FORMATS, OUTPUT
+
+
+def plan_story(offline):
+    """Picks a topic and writes a checked script. Moves on once if a topic cannot be supported."""
+    if offline:
+        item = {"topic": "offline sample", "kind": "thing", "hook": "question", "structure": "journey"}
+        plan, found = llm.offline_plan(), [llm.OFFLINE_SOURCE]
+        if problems := sources.check_plan(plan, found):
+            raise SystemExit("Offline sample failed its own check: " + "; ".join(problems))
+        return item, plan, found
+    history, skip = content.load_history(), []
+    for _ in range(2):
+        item = content.pick(history, skip)
+        print(f"Topic: {item['topic']}")
+        try:
+            found = sources.fetch_all(item["sources"])
+            return item, llm.write_plan(item, found, history), found
+        except (sources.SourceError, llm.FactCheckError) as e:
+            print(f"  dropped: {str(e)[:400]}")
+            # A source can be down for a day; only a failed fact check retires the topic.
+            if isinstance(e, llm.FactCheckError):
+                content.record({"topic": item["topic"], "kind": item["kind"], "status": "failed"})
+            skip.append(item["topic"])
+    raise SystemExit("No video today: two topics failed their checks. Nothing was made.")
+
+
+def pick_visual(scene, item, size, offline):
+    if scene.visual_type == "wiki":
+        found = visuals.wiki_image(scene.visual_query, size, offline)
+        if found:
+            return found
+        if item["kind"] == "person":
+            return visuals.ai_image(f"objects and places from the story of {item['topic']}", size, offline)
+    if scene.visual_type != "ai":
+        found = visuals.stock_video(scene.visual_query, size, offline)
+        if found:
+            return found
+    return visuals.ai_image(scene.visual_query, size, offline)
+
+
+def build_description(body, sources_used, licences, portrait):
+    """Sources and required credits are never cut off; the body is shortened instead."""
+    tail = "\n\nSources:\n" + "\n".join(s["url"] for s in sources_used)
+    credits = []
+    for x in licences:
+        if x.get("attribution_required") or x.get("type") == "music" and x.get("attribution"):
+            credits.append(x.get("attribution") or
+                           f"{x.get('author') or 'Unknown'}, {x['licence']} {x.get('licence_url', '')}, "
+                           f"{x['page_url']} (cropped)")
+    if credits:
+        tail += "\n\nCredits:\n" + "\n".join(dict.fromkeys(credits))
+    if portrait and "#shorts" not in (body + tail).lower():
+        tail += "\n\n#Shorts"
+    text = body.strip()[:max(0, 4800 - len(tail))] + tail
+    return text.replace("<", "(").replace(">", ")")  # YouTube rejects angle brackets
 
 
 def build(args):
-    state = content.load_state()
-    mode = content.next_mode(state) if args.mode == "auto" else args.mode
-    if args.offline and mode != "explainer" and not content.dataset_ready(mode):
-        mode = "explainer"
-    item = content.pick(mode, state, args.offline)
-    spiritual = mode != "explainer"
+    item, plan, found = plan_story(args.offline)
     size = FORMATS[args.format]
-    print(f"Building {mode}: {item['topic']}")
-
-    plan = llm.offline_plan(item) if args.offline else llm.write_plan(item, args.lang)
-    for s in plan.scenes:
-        s.verse = ""  # only the dataset may supply scripture text
-    if spiritual:
-        plan.scenes.insert(0, llm.Scene(role="verse", narration=item["verse"], verse=item["verse"],
-                                        visual_query=plan.thumbnail_prompt))
-
-    out = OUTPUT / f"{datetime.now():%Y%m%d-%H%M%S}-{mode}"
+    out = OUTPUT / f"{datetime.now():%Y%m%d-%H%M%S}"
     work = out / "work"
     work.mkdir(parents=True, exist_ok=True)
 
-    segments, cues, verses, offset = [], [], [], 0.0
-    for i, scene in enumerate(plan.scenes):
+    print("  voice")
+    wavs = [work / f"voice{i}.wav" for i in range(len(plan.scenes))]
+    spoken, voice = tts.narrate([tts.fix_pronunciation(s.narration) for s in plan.scenes], wavs, args.offline)
+
+    segments, cues, licences, offset = [], [], [], 0.0
+    for i, (scene, wav, words) in enumerate(zip(plan.scenes, wavs, spoken)):
         print(f"  scene {i + 1}/{len(plan.scenes)}")
-        is_verse = bool(scene.verse)
-        wav = work / f"voice{i}.wav"
-        voice = "verse" if is_verse else args.lang
-        spoken = scene.narration if is_verse else tts.fix_pronunciation(scene.narration, args.lang)
-        words = tts.speak(spoken, voice, wav, args.offline)
-        vtype = getattr(scene, "visual_type", "stock")
-        if spiritual:
-            visual = None
-        elif vtype == "wiki":
-            visual = visuals.wiki_image(scene.visual_query, size, args.offline) or visuals.stock_video(scene.visual_query, size, args.offline)
-        elif vtype == "ai":
-            visual = None
-        else:
-            visual = visuals.stock_video(scene.visual_query, size, args.offline)
-        visual = visual or visuals.ai_image(scene.visual_query, size, spiritual, args.offline)
+        visual, record = pick_visual(scene, item, size, args.offline)
+        licences.append({"used_in": f"scene {i + 1}", **record})
         seg = work / f"seg{i}.mkv"
         length = video.segment(visual, wav, size, seg, i)
-        cues += [(offset + a, offset + b, w, is_verse) for a, b, w in words]
-        if is_verse:
-            verses.append((offset, offset + length, scene.verse))
+        cues += [(offset + a, offset + b, w, False) for a, b, w in words]
         segments.append(seg)
         offset += length
 
-    tts.write_ass(work / "captions.ass", cues, verses, size, args.lang)
+    tts.write_ass(work / "captions.ass", cues, [], size, "en")
     print("  rendering final video")
-    video.finish(work, segments, mode, out / "video.mp4")
+    music = video.music_record()
+    video.finish(work, segments, out / "video.mp4", bool(music))
     shutil.rmtree(work, ignore_errors=True)
+    if music:
+        licences.append({"used_in": "background", **music})
 
     print("  thumbnail")
-    hero = visuals.ai_image(plan.thumbnail_prompt, (1280, 720), spiritual, args.offline)
-    thumb = thumbnail.render(plan.thumbnail_headline, plan.thumbnail_badge, hero,
-                             out / "thumbnail.png", spiritual)
+    hero, record = visuals.ai_image(plan.thumbnail_prompt, (1280, 720), args.offline)
+    licences.append({"used_in": "thumbnail", **record})
+    thumb = thumbnail.render(plan.thumbnail_headline, plan.thumbnail_badge, hero, out / "thumbnail.png")
+    licences.append({"used_in": "captions and thumbnail", "type": "font", "provider": "Montserrat",
+                     "licence": "SIL Open Font License 1.1", "page_url": "https://github.com/google/fonts"})
+    licences.append({"used_in": "narration", "type": "voice", "provider": voice})
 
-    desc = plan.description
-    if args.format == "9:16" and "#shorts" not in desc.lower():
-        desc = (desc.rstrip() + "\n\n#Shorts").strip()
-    meta = {"title": plan.title, "description": desc, "tags": plan.tags,
-            "category_id": plan.category_id, "thumbnail": thumb.name, "mode": mode,
-            "topic": item["topic"], "offline": args.offline,
-            "script": [s.narration for s in plan.scenes]}
-    (out / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    claims = sources.claim_records(plan, found)
+    has_ai = any(x.get("type") == "AI image" for x in licences)
+    meta = {
+        "title": plan.title,
+        "description": build_description(plan.description, found, licences, args.format == "9:16"),
+        "tags": plan.tags, "category_id": plan.category_id, "thumbnail": thumb.name,
+        "topic": item["topic"], "kind": item["kind"], "offline": args.offline,
+        "script": [s.narration for s in plan.scenes],
+        "has_ai_visuals": has_ai, "synthetic_auto": has_ai and visuals.AI_STYLE_REALISTIC,
+    }
+    for name, data in (("meta.json", meta),
+                       ("sources.json", {"sources": [{k: s[k] for k in ("id", "url", "title")} for s in found],
+                                         "claims": claims}),
+                       ("licences.json", licences)):
+        (out / name).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    review.write(out, "pending")
 
     if not (args.dry_run or args.offline):
-        content.advance(item)
-    print(f"Done: {out}")
-    if env("AUTO_PUBLISH").lower() == "true" and not (args.dry_run or args.offline):
-        publish(out)
-    else:
-        print("Watch it, then run: python main.py publish " + str(out.relative_to(Path.cwd()) if out.is_relative_to(Path.cwd()) else out))
+        content.record({"topic": item["topic"], "kind": item["kind"], "hook": item["hook"],
+                        "structure": item["structure"], "opening": plan.scenes[0].narration,
+                        "status": "built", "folder": out.name})
+    print(f"Done: {out}\nReview it with: python main.py dashboard")
 
 
-def publish(folder):
-    folder = Path(folder)
-    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-    if meta.get("offline"):
-        raise SystemExit("This is an offline test video. Not uploading it.")
-    if (folder / "youtube_id.txt").exists():
-        raise SystemExit("Already uploaded.")
-    video_id = youtube.upload(folder / "video.mp4", folder / meta["thumbnail"], meta)
-    (folder / "youtube_id.txt").write_text(video_id, encoding="utf-8")
-    shutil.rmtree(folder / "work", ignore_errors=True)
-    if CACHE.exists():
-        cutoff = datetime.now().timestamp() - 86400
-        for p in CACHE.iterdir():
-            if p.is_file() and p.stat().st_mtime < cutoff:
-                p.unlink(missing_ok=True)
-    print(f"Uploaded: https://youtu.be/{video_id}")
+def check_sources():
+    bad = 0
+    for item in content.topics():
+        print(item["topic"])
+        for url in item["sources"]:
+            try:
+                print(f"  OK   {len(sources.fetch(url)['text']):>6} chars  {url}")
+            except Exception as e:
+                bad += 1
+                print(f"  FAIL {url}  ({str(e)[:100]})")
+    print(f"{bad} source page(s) failed.")
 
 
 def main():
+    for stream_ in (sys.stdout, sys.stderr):
+        stream_.reconfigure(errors="replace")  # Windows logs cannot take every character
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
-    b.add_argument("--mode", choices=["auto", "explainer", "gita", "hanuman"], default="auto")
-    b.add_argument("--format", choices=list(FORMATS), default="16:9")
-    b.add_argument("--lang", choices=["en", "hi", "es", "fr", "de", "pt"], default=env("DEFAULT_LANG", "en"))
-    b.add_argument("--dry-run", action="store_true", help="do not advance the queue or upload")
+    b.add_argument("--mode", choices=["explainer"], default="explainer", help=argparse.SUPPRESS)
+    b.add_argument("--format", choices=list(FORMATS), default="9:16")
+    b.add_argument("--dry-run", action="store_true", help="do not record the topic as used")
     b.add_argument("--offline", action="store_true", help="test with no keys or internet")
-    sub.add_parser("publish").add_argument("folder")
-    sub.add_parser("stream").add_argument("folder")
     sub.add_parser("dashboard")
+    sub.add_parser("check-sources")
+    sub.add_parser("stream").add_argument("folder")
     args = p.parse_args()
 
     if args.cmd == "build":
         build(args)
-    elif args.cmd == "publish":
-        publish(args.folder)
     elif args.cmd == "dashboard":
         from scripts.dashboard import serve
         serve()
+    elif args.cmd == "check-sources":
+        check_sources()
     else:
         from src import rtmp
+        if review.read(args.folder)["status"] not in ("approved", "uploaded"):
+            raise SystemExit("Only approved videos can be streamed. Approve it in the dashboard first.")
         rtmp.stream(Path(args.folder) / "video.mp4")
 
 

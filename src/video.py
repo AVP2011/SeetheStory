@@ -1,4 +1,5 @@
 """FFmpeg assembly: one segment per scene, then captions and music."""
+import json
 import shutil
 
 from .config import ASSETS, FONTS, FPS
@@ -28,15 +29,32 @@ def segment(visual, audio_wav, size, out, index):
     return duration(out)
 
 
-def finish(workdir, segments, mode, out):
+MUSIC = ASSETS / "music" / "explainer_lofi.mp3"
+
+
+def music_record():
+    """Music is used only with a licence note beside it (explainer_lofi.json)."""
+    note = MUSIC.with_suffix(".json")
+    if not MUSIC.exists():
+        return None
+    try:
+        data = json.loads(note.read_text(encoding="utf-8"))
+        if all(data.get(k) for k in ("title", "source_url", "licence")):
+            return {"type": "music", **data}
+    except (OSError, ValueError, AttributeError):
+        pass
+    print(f"  WARNING: music left out. Add {note.name} with title, source_url and licence.")
+    return None
+
+
+def finish(workdir, segments, out, use_music):
     (workdir / "list.txt").write_text("".join(f"file '{s.name}'\n" for s in segments), encoding="utf-8")
     shutil.copytree(FONTS, workdir / "fonts", dirs_exist_ok=True)
-    music = ASSETS / "music" / ("explainer_lofi.mp3" if mode == "explainer" else "devotional_flute.mp3")
 
     # Relative names plus cwd avoid Windows path escaping problems in the ass filter.
     cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt"]
-    if music.exists():
-        cmd += ["-stream_loop", "-1", "-i", music.resolve(), "-filter_complex",
+    if use_music:
+        cmd += ["-stream_loop", "-1", "-i", MUSIC.resolve(), "-filter_complex",
                 "[0:v]ass=captions.ass:fontsdir=fonts[v];[1:a]volume=-22dB[m];"
                 "[0:a][m]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[a]",
                 "-map", "[v]", "-map", "[a]"]

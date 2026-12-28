@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 python scripts/setup_data.py fonts            download the two free fonts
+python scripts/setup_data.py kokoro           download the backup voice (about 350 MB)
 python scripts/setup_data.py gita             import the Gita from gita/gita (Unlicense)
 python scripts/setup_data.py chalisa          import data/source/hanuman_chalisa.txt
 python scripts/setup_data.py approve gita     after YOU have checked the text
@@ -48,6 +49,24 @@ def fonts():
         print("Downloaded", name)
 
 
+def kokoro():
+    base = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+    folder = ROOT / "models"
+    folder.mkdir(exist_ok=True)
+    for name in ("kokoro-v1.0.onnx", "voices-v1.0.bin"):
+        if (folder / name).exists():
+            continue
+        print("Downloading", name)
+        part = folder / (name + ".part")
+        with requests.get(base + name, stream=True, timeout=600) as r:
+            r.raise_for_status()
+            with open(part, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+        part.replace(folder / name)
+    print("Done. Now: pip install -r requirements-voice.txt")
+
+
 def gita():
     rows = get(GITA_URL).json()
     key = lambda r: (int(r.get("chapter_number") or r.get("chapter_id")), int(r["verse_number"]))
@@ -91,7 +110,7 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["approve"] and len(args) == 2 and args[1] in ("gita", "hanuman"):
         approve(args[1])
-    elif len(args) == 1 and args[0] in ("fonts", "gita", "chalisa"):
-        {"fonts": fonts, "gita": gita, "chalisa": chalisa}[args[0]]()
+    elif len(args) == 1 and args[0] in ("fonts", "kokoro", "gita", "chalisa"):
+        {"fonts": fonts, "kokoro": kokoro, "gita": gita, "chalisa": chalisa}[args[0]]()
     else:
         print(__doc__)
